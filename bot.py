@@ -20,9 +20,10 @@ def run_flask():
     port = int(os.environ.get("PORT", 10000))
     web_app.run(host="0.0.0.0", port=port)
 
-# --- 2. बेसिक सेटअप आणि IST वेळ (Asia/Kolkata = UTC+5:30) ---
+# --- 2. बेसिक सेटअप, IST वेळ आणि Multi-Admin सपोर्ट ---
 IST = timezone(timedelta(hours=5, minutes=30))
-ADMIN_ID = int(os.environ.get("ADMIN_ID", 0))
+raw_admins = os.environ.get("ADMIN_ID", "")
+ADMIN_IDS = [int(x.strip()) for x in raw_admins.split(",") if x.strip().isdigit()]
 MAX_POSTS = 10
 
 app = Client(
@@ -45,7 +46,7 @@ schedules_col = db.schedules
 user_states = {}
 
 def is_admin(message):
-    return bool(message.from_user and message.from_user.id == ADMIN_ID)
+    return bool(message.from_user and message.from_user.id in ADMIN_IDS)
 
 def get_col(mode):
     return marathi_col if mode == "marathi" else hindi_col
@@ -98,6 +99,7 @@ async def finalize_schedule(message, state):
         "run_at_ts": state["run_at_ts"],
         "display_time": state["display_time"],
         "posts": posts,
+        "created_by": message.from_user.id,
         "status": "pending",
         "created_at": datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
     }
@@ -123,6 +125,7 @@ async def execute_scheduled_job(job):
     mode = job["mode"]
     posts = job["posts"]
     schedule_id = job["schedule_id"]
+    notify_id = job.get("created_by") or (ADMIN_IDS[0] if ADMIN_IDS else None)
     col = get_col(mode)
 
     channels = [ch["chat_id"] async for ch in col.find({})]
@@ -130,15 +133,16 @@ async def execute_scheduled_job(job):
     sent_count = 0
     failed_count = 0
 
-    try:
-        await app.send_message(
-            ADMIN_ID,
-            f"🚀 **शेड्यूल ब्रॉडकास्ट सुरू झाले आहे!**\n"
-            f"🆔 ID: `{schedule_id}` | 📂 {mode_label(mode)}\n"
-            f"📦 पोस्ट्स: {len(posts)} | 📢 चॅनेल्स: {len(channels)}"
-        )
-    except Exception:
-        pass
+    if notify_id:
+        try:
+            await app.send_message(
+                notify_id,
+                f"🚀 **शेड्यूल ब्रॉडकास्ट सुरू झाले आहे!**\n"
+                f"🆔 ID: `{schedule_id}` | 📂 {mode_label(mode)}\n"
+                f"📦 पोस्ट्स: {len(posts)} | 📢 चॅनेल्स: {len(channels)}"
+            )
+        except Exception:
+            pass
 
     for post in posts:
         for ch_id in channels:
@@ -173,18 +177,19 @@ async def execute_scheduled_job(job):
 
     await schedules_col.delete_one({"_id": job["_id"]})
 
-    try:
-        await app.send_message(
-            ADMIN_ID,
-            f"✅ **शेड्यूल ब्रॉडकास्ट पूर्ण झाले!**\n\n"
-            f"🆔 ID: `{schedule_id}`\n"
-            f"📂 प्रकार: {mode_label(mode)}\n"
-            f"📦 पाठवलेल्या पोस्ट्स: {len(posts)}\n"
-            f"📤 यशस्वी मेसेजेस: {sent_count}\n"
-            f"❌ अयशस्वी: {failed_count}"
-        )
-    except Exception as e:
-        print(f"Admin Notify Error: {e}")
+    if notify_id:
+        try:
+            await app.send_message(
+                notify_id,
+                f"✅ **शेड्यूल ब्रॉडकास्ट पूर्ण झाले!**\n\n"
+                f"🆔 ID: `{schedule_id}`\n"
+                f"📂 प्रकार: {mode_label(mode)}\n"
+                f"📦 पाठवलेल्या पोस्ट्स: {len(posts)}\n"
+                f"📤 यशस्वी मेसेजेस: {sent_count}\n"
+                f"❌ अयशस्वी: {failed_count}"
+            )
+        except Exception as e:
+            print(f"Admin Notify Error: {e}")
 
 # --- 7. बॅकग्राउंड शेड्युलर लूप (दर 15 सेकंदांनी तपासणी) ---
 async def scheduler_loop():
@@ -203,7 +208,11 @@ async def scheduler_loop():
             print(f"Scheduler Loop Error: {e}")
         await asyncio.sleep(15)
 
-# --- 8. स्टार्ट कमांड ---
+# --- 8. स्टार्ट आणि ID कमांड्स ---
+@app.on_message(filters.private & filters.command("id"))
+async def show_id(c, m):
+    await m.reply_text(f"🆔 तुमचा Telegram User ID:\n`{m.from_user.id}`")
+
 @app.on_message(filters.private & filters.command("start"))
 async def start(c, m):
     now_str = datetime.now(IST).strftime("%I:%M %p IST")
@@ -220,7 +229,8 @@ async def start(c, m):
         f"• `/delete_marathi` / `/delete_hindi`\n"
         f"• `/add_marathi ID` / `/add_hindi ID`\n"
         f"• `/remove_marathi ID` / `/remove_hindi ID`\n"
-        f"• `/stats_marathi` / `/stats_hindi`"
+        f"• `/stats_marathi` / `/stats_hindi`\n"
+        f"• `/id` - तुमचा User ID पहा"
     )
 
 # --- 9. शेड्यूल सुरू करण्याच्या कमांड्स ---
@@ -232,7 +242,6 @@ async def start_schedule(c, m):
     mode = "marathi" if "marathi" in m.command[0].lower() else "hindi"
     user_id = m.from_user.id
 
-    # जर कमांडसोबत थेट वेळ दिली असेल (उदा. /schedule_marathi 10 am)
     if len(m.command) > 1:
         time_input = " ".join(m.command[1:])
         target_dt = parse_ist_time(time_input)
@@ -262,7 +271,6 @@ async def start_schedule(c, m):
             f"सगळ्या पोस्ट्स पाठवून झाल्यावर `/done` पाठवा किंवा रद्द करण्यासाठी `/cancel` पाठवा."
         )
 
-    # जर फक्त /schedule_marathi किंवा /schedule_hindi पाठवले असेल
     user_states[user_id] = {
         "step": "waiting_time",
         "mode": mode,
